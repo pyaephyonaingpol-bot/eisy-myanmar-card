@@ -72,4 +72,70 @@ async function handleTronDepositOps(req, res) {
 router.get('/tron-deposit-ops', handleTronDepositOps);
 router.post('/tron-deposit-ops', handleTronDepositOps);
 
+/**
+ * Collect due 404-BIN monthly fees from card balances. External scheduler only.
+ * Does not debit the user's USDT wallet.
+ */
+async function handlePagoMonthlyFees(req, res) {
+  const auth = authorizeCronBearer(req.headers.authorization);
+  if (!auth.authorized) {
+    return res.status(auth.status || 401).json({
+      ok: false,
+      success: false,
+      error: 'Unauthorized',
+      code: auth.code || 'CRON_UNAUTHORIZED',
+    });
+  }
+  try {
+    const { initDb, getDb } = require('../db');
+    try { getDb(); } catch (_) { await initDb(); }
+    const { settlePagoMonthlyFee } = require('../services/pagoCardService');
+    const db = getDb();
+    const results = [];
+    let lastId = 0;
+    let checked = 0;
+    let providerCalls = 0;
+    const maxProviderCalls = 25;
+    while (providerCalls < maxProviderCalls) {
+      const rows = await db.all(
+        `SELECT * FROM cards_v2
+         WHERE provider = 'pago' AND product_code = 'us_404_visa_bin'
+           AND status NOT IN ('terminated', 'cancelled')
+           AND id > ?
+         ORDER BY id ASC
+         LIMIT 80`,
+        lastId
+      );
+      if (!rows.length) break;
+      for (const card of rows) {
+        lastId = card.id;
+        checked += 1;
+        try {
+          const outcome = await settlePagoMonthlyFee(card, { timeoutMs: 8000 });
+          if (outcome.touchedProvider) providerCalls += 1;
+          if (outcome.action === 'charged' || outcome.action === 'frozen' || outcome.action === 'error') {
+            results.push({ card_id: card.id, action: outcome.action });
+          }
+        } catch (err) {
+          providerCalls += 1;
+          results.push({ card_id: card.id, action: 'error', code: err.code || 'PAGO_ERROR' });
+        }
+        if (providerCalls >= maxProviderCalls) break;
+      }
+    }
+    return res.json({ success: true, ok: true, checked, provider_calls: providerCalls, results });
+  } catch (err) {
+    console.error('[cron/pago-monthly-fee]', err.code || '', err.message);
+    return res.status(500).json({
+      ok: false,
+      success: false,
+      error: 'Monthly fee run failed',
+      code: 'CRON_MONTHLY_FEE_FAILED',
+    });
+  }
+}
+
+router.get('/pago-monthly-fee', handlePagoMonthlyFees);
+router.post('/pago-monthly-fee', handlePagoMonthlyFees);
+
 module.exports = router;

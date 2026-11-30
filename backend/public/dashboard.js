@@ -1575,6 +1575,12 @@ const Dashboard = {
     if (this.isCardSuspended(card)) {
       return 'This card is currently suspended. Please contact support or check back later.';
     }
+    if (this.isCardFrozen(card) && card.freeze_reason === 'monthly_fee') {
+      return this.i18nText(
+        'pago_monthly_fee_frozen',
+        'This card is frozen because the $2.00 monthly fee could not be taken from the card balance. Top up the card before using it again.'
+      );
+    }
     if (this.isCardFrozen(card)) {
       return 'This card is frozen due to a security or compliance review. Please contact support or check back later.';
     }
@@ -10915,6 +10921,27 @@ const Dashboard = {
     if ($('pagoCardDetailBalance')) {
       $('pagoCardDetailBalance').textContent = this.pagoCardBalanceText(card);
     }
+    const feeNote = $('pagoMonthlyFeeNote');
+    if (feeNote) {
+      const fee = Number(card.monthly_fee_usd);
+      if (Number.isFinite(fee) && fee > 0) {
+        feeNote.textContent = this.i18nText(
+          'pago_monthly_fee_note',
+          `Monthly fee $${fee.toFixed(2)}, taken from this card's balance.`
+        );
+        feeNote.classList.remove('hidden');
+      } else {
+        feeNote.textContent = '';
+        feeNote.classList.add('hidden');
+      }
+    }
+    const feeAlert = $('pagoCardStatusAlert');
+    if (feeAlert) {
+      const alertMsg = this.cardStatusAlertMessage(card);
+      const showFeeAlert = card.freeze_reason === 'monthly_fee' && alertMsg;
+      feeAlert.textContent = showFeeAlert ? alertMsg : '';
+      feeAlert.classList.toggle('hidden', !showFeeAlert);
+    }
 
     this.renderPagoPanIframe(card);
     const iframeMode = this.usesPagoPanIframe(card);
@@ -10961,16 +10988,17 @@ const Dashboard = {
     const status = String(card?.status || '').toLowerCase();
     const terminated = status === 'terminated';
     const frozen = status === 'frozen';
+    const monthlyFeeFrozen = frozen && card?.freeze_reason === 'monthly_fee';
     const active = !status || status === 'active';
     const topupBtn = $('pagoCardTopupOpenBtn');
     const withdrawBtn = $('pagoCardWithdrawOpenBtn');
     const blockBtn = $('pagoCardBlockBtn');
     const unblockBtn = $('pagoCardUnblockBtn');
     const terminateBtn = $('pagoCardTerminateOpenBtn');
-    if (topupBtn) topupBtn.classList.toggle('hidden', !active || terminated);
+    if (topupBtn) topupBtn.classList.toggle('hidden', terminated || (!active && !monthlyFeeFrozen));
     if (withdrawBtn) withdrawBtn.classList.toggle('hidden', !active || terminated);
     if (blockBtn) blockBtn.classList.toggle('hidden', !active || terminated);
-    if (unblockBtn) unblockBtn.classList.toggle('hidden', !frozen || terminated);
+    if (unblockBtn) unblockBtn.classList.toggle('hidden', !frozen || terminated || monthlyFeeFrozen);
     if (terminateBtn) terminateBtn.classList.toggle('hidden', terminated);
   },
 

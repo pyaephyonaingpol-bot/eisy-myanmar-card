@@ -117,6 +117,9 @@ function mapCardForClient(c) {
     funding_wallet: metadata.wallet_type || metadata.payment_method || null,
     created_at: c.created_at,
     activated_at: metadata.activated_at || c.activated_at || null,
+    monthly_fee_usd: (c.product_code || metadata.product_code) === 'us_404_visa_bin' ? 2 : null,
+    monthly_fee_source: (c.product_code || metadata.product_code) === 'us_404_visa_bin' ? 'card_balance' : null,
+    freeze_reason: metadata.freeze_reason || null,
     label: pending ? 'Pending request' : `Card •••• ${last4}${c.is_primary ? ' (Primary)' : ''}`,
     last4,
   };
@@ -186,6 +189,14 @@ router.get('/cards', requireAuth, requireSensitive, async (req, res) => {
     const user = await User.findById(req.user.id);
     const wantSync = String(req.query?.sync || req.query?.reconcile || '').trim() === '1'
       || String(req.query?.sync || '').toLowerCase() === 'true';
+
+    // Local freeze only — no Pagocards call on the list path.
+    try {
+      const { markLocalMonthlyFeeFreezes } = require('../services/pagoCardService');
+      await markLocalMonthlyFeeFreezes(req.user.id);
+    } catch (err) {
+      console.warn('[user/cards] monthly fee mark skipped:', err.code || err.message);
+    }
 
     // Always return local Turso rows first — never block login paint on Pagocards.
     let payload = await getUserCardsPayload(req.user.id);
@@ -1039,6 +1050,15 @@ router.get('/cards/:id', requireAuth, requireSensitive, async (req, res) => {
               ? 'PAGO_CARD_RETRIEVE_FAILED'
               : 'PAGO_BAD_RESPONSE'));
         console.warn('[user/cards/detail] provider fetch soft-fail:', err.code || err.message);
+      }
+    }
+    if (!res.headersSent) {
+      try {
+        const { settlePagoMonthlyFee } = require('../services/pagoCardService');
+        const fresh = await Card.findById(cardId);
+        if (fresh) await settlePagoMonthlyFee(fresh, { timeoutMs: 4000 });
+      } catch (err) {
+        console.warn('[user/cards/detail] monthly fee skipped:', err.code || err.message);
       }
     }
     const payload = await getUserCardsPayload(req.user.id);
