@@ -605,9 +605,16 @@ router.post(
         productCode: DEFAULT_ISSUE_PRODUCT,
         firstName: req.body?.first_name,
         lastName: req.body?.last_name,
-        email: req.body?.email || req.user.email,
+        email: req.user.email,
         initialLoad: req.body?.initial_load,
       }), CARD_CREATE_ROUTE_TIMEOUT_MS, 'Card creation');
+      console.info('[security] card_issued', JSON.stringify({
+        user_id: req.user.id,
+        local_card_id: result.card?.id || null,
+        pago_card_id: result.card?.pago_card_id || null,
+        ip: getRequestIp(req) || req.ip || null,
+        at: new Date().toISOString(),
+      }));
       const payload = await getUserCardsPayload(req.user.id);
       const card = payload.cards.find((item) => Number(item.id) === Number(result.card?.id)) || null;
       res.status(201).json({
@@ -1099,6 +1106,17 @@ router.post('/cards/:id/topup', requireAuth, requireSensitive, async (req, res) 
       localCardId: cardId,
       amountUsd: amount,
     });
+    const { getRequestIp } = require('../middleware/ipBlocklist');
+    console.info('[security] card_topup', JSON.stringify({
+      user_id: req.user.id,
+      local_card_id: cardId,
+      pago_card_id: result.card?.pago_card_id || null,
+      funded_usd: result.funded_usd,
+      debited_usdt: result.debited_usdt,
+      transaction_id: result.transaction_id || null,
+      ip: getRequestIp(req) || req.ip || null,
+      at: new Date().toISOString(),
+    }));
     const payload = await getUserCardsPayload(req.user.id);
     const card = payload.cards.find((item) => Number(item.id) === cardId) || null;
     res.json({
@@ -1230,6 +1248,9 @@ router.post('/cards/:id/terminate', requireAuth, requireSensitive, async (req, r
 router.post('/card/reload', requireAuth, requireSensitive, async (req, res) => {
   try {
     const cardId = parseInt(req.body?.card_id, 10);
+    if (!Number.isFinite(cardId) || cardId <= 0) {
+      return res.status(400).json({ error: 'Invalid card id', code: 'INVALID_CARD_ID' });
+    }
     const amount = req.body?.amount_usdt ?? req.body?.amount ?? req.body?.top_up_usd;
     const { topUpPagoCard } = require('../services/pagoCardService');
     const result = await topUpPagoCard({
@@ -1237,6 +1258,17 @@ router.post('/card/reload', requireAuth, requireSensitive, async (req, res) => {
       localCardId: cardId,
       amountUsd: amount,
     });
+    const { getRequestIp } = require('../middleware/ipBlocklist');
+    console.info('[security] card_topup', JSON.stringify({
+      user_id: req.user.id,
+      local_card_id: cardId,
+      funded_usd: result.funded_usd,
+      debited_usdt: result.debited_usdt,
+      transaction_id: result.transaction_id || null,
+      ip: getRequestIp(req) || req.ip || null,
+      path: '/api/user/card/reload',
+      at: new Date().toISOString(),
+    }));
     res.json({
       success: true,
       message: `Card topped up with $${Number(result.funded_usd).toFixed(2)}. Wallet debit ${Number(result.debited_usdt).toFixed(2)} USDT.`,

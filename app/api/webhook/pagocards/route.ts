@@ -70,7 +70,17 @@ async function tryPersist(rawBody: unknown): Promise<PersistResult> {
   try {
     const service = require(path.join(process.cwd(), 'backend/src/services/pago3dsWebhookService.js'));
     if (service && typeof service.handlePagocardsWebhook === 'function') {
-      const result = await service.handlePagocardsWebhook(rawBody);
+      const headerBag = {
+        'x-pago-webhook-secret': request.headers.get('x-pago-webhook-secret') || '',
+        'x-pagocards-secret': request.headers.get('x-pagocards-secret') || '',
+        authorization: request.headers.get('authorization') || '',
+      };
+      const result = await service.handlePagocardsWebhook(rawBody, {
+        headers: headerBag,
+        get(name: string) {
+          return headerBag[String(name || '').toLowerCase()] || '';
+        },
+      });
       return {
         saved: Boolean(result?.saved ?? result?.row),
         duplicate: Boolean(result?.duplicate),
@@ -139,7 +149,6 @@ export async function POST(request: Request): Promise<Response> {
     eventType: event.eventType,
     is3ds: event.is3ds,
     hasOtp: Boolean(event.otp),
-    otp: event.otp,
     cardId: event.cardId,
     cardStatus: event.localStatus || null,
     pagoStatus: event.cardStatus || null,

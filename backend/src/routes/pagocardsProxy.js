@@ -53,15 +53,39 @@ function upstreamPathname(restPath) {
   return `/api/v1${p}`.replace(/\/{2,}/g, '/');
 }
 
+const STRIP_FORWARD_HEADERS = new Set([
+  ...HOP_BY_HOP,
+  'cookie',
+  'authorization',
+  'x-admin-key',
+  'x-pin-token',
+  'x-biometric-token',
+  PAGO_PROXY_ACCESS_HEADER,
+]);
+
+/** Business paths the server client actually calls. Collection GET and /api/admin are denied. */
+const CARD_ID_RE = '[A-Za-z0-9_-]{1,80}';
+
+function proxyPathAllowed(method, pathname) {
+  const p = String(pathname || '').split('?')[0].replace(/\/+$/, '') || '/';
+  if (p.includes('..') || p.includes('\\') || p.includes('//')) return false;
+  const m = String(method || 'GET').toUpperCase();
+  if (m === 'POST' && (p === '/api/v1/cards' || p === '/api/v1/cards/getallcards')) return true;
+  if (m === 'GET' && new RegExp(`^/api/v1/cards/${CARD_ID_RE}$`).test(p)) return true;
+  if (m === 'GET' && new RegExp(`^/api/v1/cards/${CARD_ID_RE}/transactions$`).test(p)) return true;
+  if (m === 'POST' && new RegExp(`^/api/v1/cards/${CARD_ID_RE}/(fund|withdraw|block|unblock|terminate)$`).test(p)) {
+    return true;
+  }
+  return false;
+}
+
 function buildForwardHeaders(req, upstreamUrl) {
   const out = {};
   const upstreamHost = upstreamUrl.hostname;
   for (const [key, value] of Object.entries(req.headers)) {
     if (!value) continue;
     const lower = key.toLowerCase();
-    if (HOP_BY_HOP.has(lower)) continue;
-    // Never forward our proxy gate key to Pagocards.
-    if (lower === PAGO_PROXY_ACCESS_HEADER) continue;
+    if (STRIP_FORWARD_HEADERS.has(lower)) continue;
     out[key] = value;
   }
   out.host = upstreamHost;
@@ -100,7 +124,8 @@ function alertUnauthorizedProxyAttempt(req) {
 }
 
 router.use((req, res, next) => {
-  if (String(req.method || '').toUpperCase() === 'OPTIONS') return next();
+  // OPTIONS is not a free pass: an unauthenticated preflight must not be
+  // forwarded to Pagocards (create/top-up live on this same proxy).
   if (requestHasValidPagoProxyAccess(req)) return next();
   console.warn(
     '[pago/proxy] denied unauthorized request',
@@ -134,6 +159,23 @@ router.use(async (req, res) => {
   const target = new URL(upPath + search, `${upstreamBase.protocol}//${upstreamBase.host}`);
 
   const method = (req.method || 'GET').toUpperCase();
+  if (method === 'OPTIONS') {
+    res.set('Allow', 'GET, POST');
+    return res.status(204).end();
+  }
+  if (!proxyPathAllowed(method, target.pathname)) {
+    console.warn(
+      '[pago/proxy] denied path',
+      method,
+      String(target.pathname || '').slice(0, 160),
+      req.ip || ''
+    );
+    alertUnauthorizedProxyAttempt(req);
+    return res.status(403).json({
+      error: 'Pagocards proxy path is not allowed',
+      code: 'PAGO_PROXY_PATH',
+    });
+  }
   const headers = buildForwardHeaders(req, target);
   if (!headers['content-type'] && method !== 'GET' && method !== 'HEAD') {
     headers['content-type'] = 'application/json';
@@ -167,7 +209,6 @@ router.use(async (req, res) => {
     return res.status(502).json({
       error: 'Pagocards upstream unreachable',
       code: 'PAGO_PROXY_UPSTREAM_ERROR',
-      detail: String(err.message || err).slice(0, 200),
     });
   }
 });
