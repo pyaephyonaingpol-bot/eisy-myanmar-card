@@ -317,8 +317,13 @@ const Auth = {
         try {
           data = text ? JSON.parse(text) : {};
         } catch (parseErr) {
-          console.error('[Auth.api] JSON parse error', parseErr, text);
-          throw new Error(`Invalid server response (${res.status})`);
+          console.error('[Auth.api] JSON parse error', parseErr, text.slice(0, 180));
+          const err = new Error(`Invalid server response (${res.status})`);
+          err.status = res.status;
+          err.code = 'INVALID_SERVER_RESPONSE';
+          err.path = path;
+          err.method = m;
+          throw err;
         }
 
         if (window.__EISY_DEBUG_API) console.log(`[Auth.api] ${m} ${path} → ${res.status}`, data);

@@ -11323,10 +11323,28 @@ const Dashboard = {
    * Reconcile orphaned Pago cards. Prefer background mode so login never waits
    * on the provider; a follow-up local GET refreshes the UI when imports land.
    */
+  cardIssueNeedsReconcile(err) {
+    const status = Number(err?.status) || 0;
+    const code = String(err?.code || '');
+    const msg = String(err?.message || '');
+    return (
+      status === 502
+      || status === 503
+      || status === 504
+      || code === 'CARD_REQUEST_TIMEOUT'
+      || code === 'PAGO_TIMEOUT'
+      || code === 'REQUEST_TIMEOUT'
+      || code === 'INVALID_SERVER_RESPONSE'
+      || code === 'PAGO_CARD_SAVE_FAILED'
+      || /invalid server response/i.test(msg)
+    );
+  },
+
   async syncPagoCardsFromProvider({
     pagoCardId = null,
     silent = true,
     background = true,
+    recover = false,
   } = {}) {
     if (!Auth.isLoggedIn() || Auth.needsPinUnlock()) return null;
     if (this._cardSyncInflight && !pagoCardId) {
@@ -11335,12 +11353,12 @@ const Dashboard = {
     const run = (async () => {
       try {
         const body = pagoCardId
-          ? { pago_card_id: pagoCardId }
-          : (background ? { background: true } : {});
+          ? { pago_card_id: pagoCardId, recover: true }
+          : (background && !recover ? { background: true } : { recover: true });
         const data = await Auth.api('POST', '/api/user/cards/sync', body, {
           sensitive: true,
-          // Background ack is fast; foreground sync uses the raised Auth default (45s).
-          timeoutMs: background && !pagoCardId ? 20000 : 45000,
+          // Background ack is fast. Recovery waits for the provider import.
+          timeoutMs: background && !pagoCardId && !recover ? 20000 : 25000,
           force: true,
           skipDedupe: true,
         });
@@ -11570,14 +11588,32 @@ const Dashboard = {
         }
       }
       const orphanId = err.response?.pago_card_id || err.pago_card_id;
-      if (err.code === 'PAGO_CARD_SAVE_FAILED' && orphanId) {
-        this.toast('Card issued at Pago — importing into your account…', 'ok');
+      if (this.cardIssueNeedsReconcile(err)) {
+        const beforeIds = new Set((this.allCards || []).map((item) => String(item.id)));
+        this.toast(
+          this.i18nText(
+            'pago_issue_recovering',
+            'Card service was slow. Checking whether your card was issued…'
+          ),
+          'ok'
+        );
         const synced = await this.syncPagoCardsFromProvider({
-          pagoCardId: orphanId,
+          pagoCardId: orphanId || null,
           silent: true,
+          background: false,
+          recover: true,
         });
-        const card = synced?.card
-          || (this.allCards || []).find((item) => item.pago_card_id === orphanId);
+        await this.loadAllCards({
+          forceRefresh: true,
+          silent: true,
+          preserveSelection: true,
+        }).catch(() => {});
+        const card = (this.allCards || []).find((item) => !beforeIds.has(String(item.id)))
+          || (orphanId
+            ? (this.allCards || []).find((item) => item.pago_card_id === orphanId)
+            : null)
+          || synced?.card
+          || null;
         if (card) {
           this.showPagoCardDetail(card);
           this.toast(this.i18nText('card_issued_ok', 'Your virtual card is ready.'), 'ok');

@@ -703,10 +703,12 @@ router.post('/cards/sync', requireAuth, requireSensitive, async (req, res) => {
       });
     }
 
+    const recover = req.body?.recover === true;
     const result = await withCardApiSoftBudget(
       syncPagoCardsForUser(req.user.id, { pagoCardId }),
-      // Explicit single-card import may need a bit longer; list sync stays short.
-      pagoCardId ? CARD_SYNC_BUDGET_MS + 4000 : CARD_SYNC_BUDGET_MS,
+      // Issue recovery waits long enough to import the provider card into cards_v2.
+      // Ordinary list sync stays short so login is not held on Pagocards.
+      recover || pagoCardId ? Math.max(CARD_SYNC_BUDGET_MS + 4000, 18000) : CARD_SYNC_BUDGET_MS,
       'Card sync'
     );
 
