@@ -440,7 +440,20 @@ async function issuePagoCardForUser({
   }
 
   const names = splitName(firstName, lastName, user.name);
-  const cardEmailRaw = String(email || user.email || '').trim();
+  const accountEmail = String(user.email || '').trim();
+  const requestedEmail = String(email || '').trim();
+  if (
+    requestedEmail
+    && accountEmail
+    && requestedEmail.toLowerCase() !== accountEmail.toLowerCase()
+  ) {
+    throw httpError(
+      'Card email must match your account email',
+      403,
+      'CARD_EMAIL_MISMATCH'
+    );
+  }
+  const cardEmailRaw = accountEmail || requestedEmail;
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cardEmailRaw)) {
     throw httpError('A valid email is required', 400, 'VALIDATION_ERROR');
   }
@@ -786,6 +799,17 @@ async function syncPagoCardsForUser(userId, { pagoCardId = null } = {}, deps = {
     for (const summary of summaries || []) {
       const remoteId = String(summary.card_id || summary.cardid || '').trim();
       if (!remoteId) continue;
+      const accountEmail = email.toLowerCase();
+      const summaryEmail = String(summary.useremail || summary.email || '').trim().toLowerCase();
+      // Never attach a provider card whose listed email is someone else's.
+      // A missing summary email is not proof it belongs to this account.
+      if (!summaryEmail || summaryEmail !== accountEmail) {
+        console.warn('[pago] sync skipped email mismatch', JSON.stringify({
+          user_id: userId,
+          pago_card_id: remoteId,
+        }));
+        continue;
+      }
 
       const existing = await Card.findByPagoCardId(remoteId);
       if (existing && Number(existing.user_id) !== Number(userId)) {
@@ -809,7 +833,7 @@ async function syncPagoCardsForUser(userId, { pagoCardId = null } = {}, deps = {
             brand: summary.brand || null,
             status: 'active',
             name_on_card: user.name || null,
-            email: summary.useremail || summary.email || email,
+            email: summary.useremail || summary.email || null,
             last_four: summary.last_four || summary.lastfour || null,
             balance: null,
             card_number: null,
@@ -817,6 +841,14 @@ async function syncPagoCardsForUser(userId, { pagoCardId = null } = {}, deps = {
           };
         }
         const fields = cardFieldsFromProvider(remote);
+        const remoteEmail = String(fields.email || remote?.email || '').trim().toLowerCase();
+        if (remoteEmail && remoteEmail !== accountEmail) {
+          console.warn('[pago] sync skipped provider email mismatch', JSON.stringify({
+            user_id: userId,
+            pago_card_id: remoteId,
+          }));
+          continue;
+        }
         if (!fields.pagoCardId) fields.pagoCardId = remoteId;
         if (!fields.productCode) fields.productCode = product.code;
         if (!fields.lastFour && (summary.last_four || summary.lastfour)) {

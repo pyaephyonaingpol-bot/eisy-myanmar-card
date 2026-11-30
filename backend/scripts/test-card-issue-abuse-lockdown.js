@@ -73,7 +73,10 @@ assert.strictEqual(
 
   const proxySrc = fs.readFileSync(path.join(__dirname, '../src/routes/pagocardsProxy.js'), 'utf8');
   assert.ok(proxySrc.includes('PAGO_PROXY_UNAUTHORIZED'));
+  assert.ok(proxySrc.includes('PAGO_PROXY_PATH'));
   assert.ok(proxySrc.includes('requestHasValidPagoProxyAccess'));
+  assert.ok(proxySrc.includes('proxyPathAllowed'));
+  assert.ok(!proxySrc.includes("=== 'OPTIONS') return next()"));
 
   const userSrc = fs.readFileSync(path.join(__dirname, '../src/routes/user.js'), 'utf8');
   assert.ok(userSrc.includes('cardIssueLimiter'));
@@ -101,6 +104,7 @@ assert.strictEqual(
   const pagoSrc = fs.readFileSync(path.join(__dirname, '../src/services/pagoCardService.js'), 'utf8');
   assert.ok(pagoSrc.includes('CARD_LIMIT_REACHED'));
   assert.ok(pagoSrc.includes('assertGmailOnlyForOtp'));
+  assert.ok(pagoSrc.includes('CARD_EMAIL_MISMATCH'));
 
   const clientSrc = fs.readFileSync(path.join(__dirname, '../../lib/pagocard.ts'), 'utf8');
   assert.ok(clientSrc.includes('PAGO_PROXY_ACCESS_HEADER'));

@@ -4,6 +4,7 @@
  * Smoke: path rewriting for Droplet /api/pago proxy + requests reach upstream with correct path.
  */
 const http = require('http');
+const crypto = require('crypto');
 const assert = require('assert');
 
 async function testProxyForwardsPath() {
@@ -20,7 +21,14 @@ async function testProxyForwardsPath() {
   });
   const upPort = upstream.address().port;
   const prevOrigin = process.env.PAGO_PROXY_UPSTREAM_ORIGIN;
+  const prevSecret = process.env.PAGO_CARD_SECRET_KEY;
   process.env.PAGO_PROXY_UPSTREAM_ORIGIN = `http://127.0.0.1:${upPort}`;
+  process.env.PAGO_CARD_SECRET_KEY = 'sec-test-key-for-proxy-gate';
+  delete process.env.PAGO_PROXY_ACCESS_KEY;
+  const proxyKey = crypto
+    .createHash('sha256')
+    .update('eisy-pago-proxy-v1:sec-test-key-for-proxy-gate')
+    .digest('hex');
 
   // eslint-disable-next-line global-require
   delete require.cache[require.resolve('../src/routes/pagocardsProxy')];
@@ -37,8 +45,26 @@ async function testProxyForwardsPath() {
   const appPort = server.address().port;
 
   try {
+    const anon = await fetch(`http://127.0.0.1:${appPort}/api/pago/api/v1/cards`, { method: 'GET' });
+    assert.strictEqual(anon.status, 401);
+    const anonBody = await anon.json();
+    assert.strictEqual(anonBody.code, 'PAGO_PROXY_UNAUTHORIZED');
+    assert.strictEqual(lastUpstreamPath, '', 'anonymous proxy calls must not reach Pagocards');
+
+    const listAll = await fetch(`http://127.0.0.1:${appPort}/api/pago/api/v1/cards`, {
+      method: 'GET',
+      headers: { 'x-eisy-pago-proxy-key': proxyKey },
+    });
+    assert.strictEqual(listAll.status, 403);
+    const listBody = await listAll.json();
+    assert.strictEqual(listBody.code, 'PAGO_PROXY_PATH');
+    assert.strictEqual(lastUpstreamPath, '', 'collection list must not be forwarded');
+
     const url = `http://127.0.0.1:${appPort}/api/pago/cards/test-id`;
-    const res = await fetch(url, { method: 'GET', headers: { publickey: 'k', secretkey: 's' } });
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { 'x-eisy-pago-proxy-key': proxyKey, publickey: 'k', secretkey: 's' },
+    });
     assert.strictEqual(res.status, 200);
     const body = await res.json();
     assert.strictEqual(body.path, '/api/v1/cards/test-id');
@@ -49,6 +75,8 @@ async function testProxyForwardsPath() {
     await new Promise((resolve) => upstream.close(resolve));
     if (prevOrigin === undefined) delete process.env.PAGO_PROXY_UPSTREAM_ORIGIN;
     else process.env.PAGO_PROXY_UPSTREAM_ORIGIN = prevOrigin;
+    if (prevSecret === undefined) delete process.env.PAGO_CARD_SECRET_KEY;
+    else process.env.PAGO_CARD_SECRET_KEY = prevSecret;
   }
 }
 

@@ -143,9 +143,6 @@ router.post('/pagocards', async (req, res) => {
       eventType: result.event?.eventType || null,
       is3ds: Boolean(result.event?.is3ds),
       hasOtp: Boolean(result.event?.otp),
-      // Echo otp so operators can confirm extraction in Pagocards delivery logs.
-      // Dashboard still loads codes from pago_3ds_events via /api/user/cards/:id/3ds.
-      otp: result.event?.otp || null,
       transactionOutcome: result.transactionOutcome || result.event?.transactionOutcome || null,
       cardId: result.event?.cardId || null,
       cardStatus: result.event?.localStatus || null,
@@ -160,8 +157,8 @@ router.post('/pagocards', async (req, res) => {
   } catch (err) {
     const status = err.status || (err.code === 'PAGO_WEBHOOK_UNAUTHORIZED' ? 401 : 500);
     console.error('[webhook/pagocards]', err.message, err.code || '');
-    if (status === 401) {
-      return res.status(401).json({
+    if (status === 401 || status === 503) {
+      return res.status(status).json({
         ok: false,
         error: err.message || 'Unauthorized',
         code: err.code || 'PAGO_WEBHOOK_UNAUTHORIZED',
