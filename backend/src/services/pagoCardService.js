@@ -13,6 +13,17 @@ const {
   readCardPanUrlFromSources,
 } = require('./pagoPanView');
 const { quoteCardIssuanceCheckout } = require('../constants/cardIssuanceFees');
+const {
+  PAGO_404_MONTHLY_FEE_USD,
+  MONTHLY_FEE_FREEZE_REASON,
+  monthlyFeeApplies,
+  parseCardMeta,
+  currentDuePeriod,
+  feeAlreadyPaid,
+  paidPeriods,
+  cardBalanceUsd,
+  canCollectMonthlyFee,
+} = require('../constants/cardMonthlyFee');
 
 const PAGO_PRODUCTS = [
   { code: 'us_493_visa_bin_v2', label: 'Visa (493)', allows_initial_load: true },
@@ -959,7 +970,13 @@ async function topUpPagoCard({ userId, localCardId, amountUsd }, deps = {}) {
   if (!card.pago_card_id) {
     throw httpError('This card is not a Pago Card', 400, 'NOT_PAGO_CARD');
   }
-  if (mapPagoStatus(card.pago_status || card.status) !== 'active' && String(card.status) !== 'active') {
+  const topupMeta = parseCardMeta(card);
+  const monthlyFeeFrozen = topupMeta.freeze_reason === MONTHLY_FEE_FREEZE_REASON;
+  if (
+    mapPagoStatus(card.pago_status || card.status) !== 'active'
+    && String(card.status) !== 'active'
+    && !monthlyFeeFrozen
+  ) {
     throw httpError('Only active cards can be topped up', 400, 'CARD_NOT_ACTIVE');
   }
 
@@ -1084,13 +1101,21 @@ async function topUpPagoCard({ userId, localCardId, amountUsd }, deps = {}) {
     }
   }
 
+  let settled = updated;
+  try {
+    const feeResult = await settlePagoMonthlyFee(updated, deps);
+    if (feeResult?.card) settled = feeResult.card;
+  } catch (err) {
+    console.warn('[pago] monthly fee after top-up skipped:', err.code || err.message);
+  }
+
   return {
-    card: updated,
+    card: settled,
     debited_usdt: pricing.deposit_usdt,
     funded_usd: fundAmount,
     reload_fee_usd: pricing.reload_fee_usd,
     transaction_id: funded?.transaction_id || null,
-    display_status: displayStatusLabel(updated?.status || 'active'),
+    display_status: displayStatusLabel(settled?.status || 'active'),
   };
 }
 
@@ -1296,6 +1321,14 @@ async function unblockPagoCard({ userId, localCardId }, deps = {}) {
   }
   if (status !== 'frozen' && String(card.status) !== 'frozen') {
     throw httpError('Only blocked cards can be unblocked', 400, 'CARD_NOT_BLOCKED');
+  }
+  const unblockMeta = parseCardMeta(card);
+  if (unblockMeta.freeze_reason === MONTHLY_FEE_FREEZE_REASON) {
+    throw httpError(
+      `Top up the card to cover the $${PAGO_404_MONTHLY_FEE_USD.toFixed(2)} monthly fee before using it again.`,
+      409,
+      'MONTHLY_FEE_UNPAID'
+    );
   }
 
   const client = getClient({ ...deps, timeoutMs: deps.timeoutMs || CARD_CREATE_TIMEOUT_MS });
@@ -1648,6 +1681,162 @@ async function listPagoCardTransactions({ userId, localCardId, page = 1 } = {}, 
   };
 }
 
+const MONTHLY_FEE_REASON = `Monthly fee of $${PAGO_404_MONTHLY_FEE_USD.toFixed(2)} could not be taken from the card balance. Top up the card before using it again.`;
+
+async function freezeCardForMonthlyFee(card, period, deps = {}) {
+  let row = await Card.mergeMetadata(card.id, {
+    freeze_reason: MONTHLY_FEE_FREEZE_REASON,
+    monthly_fee_usd: PAGO_404_MONTHLY_FEE_USD,
+    monthly_fee_period: period,
+    monthly_fee_source: 'card_balance',
+  });
+  row = await Card.updateStatus(card.id, 'frozen', { statusReason: MONTHLY_FEE_REASON });
+  const alreadyBlocked = cardStatusKey(row) === 'frozen' && String(card.pago_status || '').toLowerCase() === 'freeze';
+  let touchedProvider = false;
+  if (!deps.skipProvider && row?.pago_card_id && !alreadyBlocked) {
+    try {
+      const client = getClient({ ...deps, timeoutMs: deps.timeoutMs || CARD_FETCH_TIMEOUT_MS });
+      if (typeof client.blockCard === 'function') {
+        touchedProvider = true;
+        const remote = await withCardApiTimeout(
+          client.blockCard(row.pago_card_id, {
+            idempotencyKey: `pago-monthly-freeze-${row.id}-${period}`,
+          }),
+          Number(deps.timeoutMs) || 8000,
+          'Monthly fee freeze',
+          { route: 'pago-monthly-fee', upstream: 'pagocards:/api/v1/cards/:id/block' }
+        );
+        row = await syncCardFromProvider(row, remote, 'frozen');
+        row = await Card.mergeMetadata(row.id, {
+          freeze_reason: MONTHLY_FEE_FREEZE_REASON,
+          monthly_fee_usd: PAGO_404_MONTHLY_FEE_USD,
+          monthly_fee_period: period,
+          monthly_fee_source: 'card_balance',
+        });
+        if (String(row.status) !== 'frozen') {
+          row = await Card.updateStatus(row.id, 'frozen', { statusReason: MONTHLY_FEE_REASON });
+        }
+      }
+    } catch (err) {
+      console.warn('[pago] monthly fee freeze provider skipped:', err.code || err.message);
+    }
+  }
+  return { action: 'frozen', card: await Card.findById(card.id), touchedProvider };
+}
+
+/**
+ * Take the 404-BIN monthly fee from the card balance. Never debits the USDT wallet.
+ * A balance that cannot cover the fee (including Pago's $5 remaining rule on withdraw)
+ * freezes the card until a top-up makes collection possible.
+ */
+async function settlePagoMonthlyFee(card, deps = {}) {
+  if (!card || !monthlyFeeApplies(card)) return { action: 'skip', card };
+  if (String(card.status || '').toLowerCase() === 'terminated') return { action: 'skip', card };
+  const now = deps.now ? new Date(deps.now) : new Date();
+  const period = currentDuePeriod(card.created_at || card.activated_at, now);
+  if (!period) return { action: 'not_due', card };
+  const meta = parseCardMeta(card);
+  const balance = cardBalanceUsd(card);
+  const paid = feeAlreadyPaid(meta, period);
+
+  if (paid && meta.freeze_reason !== MONTHLY_FEE_FREEZE_REASON) {
+    return { action: 'paid', card };
+  }
+
+  if (!canCollectMonthlyFee(balance, { minRemainingUsd: MIN_CARD_REMAINING_USD })) {
+    if (meta.freeze_reason === MONTHLY_FEE_FREEZE_REASON && String(card.status) === 'frozen') {
+      return { action: 'frozen', card };
+    }
+    return freezeCardForMonthlyFee(card, period, deps);
+  }
+
+  if (paid) return { action: 'paid', card };
+
+  const client = getClient({ ...deps, timeoutMs: deps.timeoutMs || CARD_FETCH_TIMEOUT_MS });
+  if (typeof client.withdrawCard !== 'function') {
+    return { action: 'deferred', card, touchedProvider: false };
+  }
+
+  let withdrawn;
+  try {
+    withdrawn = await withCardApiTimeout(
+      client.withdrawCard(card.pago_card_id, PAGO_404_MONTHLY_FEE_USD, {
+        idempotencyKey: `pago-monthly-${card.id}-${period}`,
+      }),
+      Number(deps.timeoutMs) || 8000,
+      'Monthly fee',
+      { route: 'pago-monthly-fee', upstream: 'pagocards:/api/v1/cards/:id/withdraw' }
+    );
+  } catch (err) {
+    if (isCardTimeoutError(err)) {
+      console.warn('[pago] monthly fee withdraw timed out');
+      return { action: 'deferred', card, touchedProvider: true };
+    }
+    console.warn('[pago] monthly fee withdraw failed:', err.code || err.message);
+    return freezeCardForMonthlyFee(card, period, deps);
+  }
+
+  const remoteBalance = readBalance(withdrawn || {}).balance_display_usd;
+  let row = await syncCardFromProvider(card, withdrawn, 'active');
+  if (Number.isFinite(Number(remoteBalance))) {
+    row = await Card.updateFromPago(card.id, { balanceDisplayUsd: Number(remoteBalance) });
+  } else if (Number.isFinite(balance)) {
+    row = await Card.updateFromPago(card.id, {
+      balanceDisplayUsd: Math.round((balance - PAGO_404_MONTHLY_FEE_USD) * 100) / 100,
+    });
+  }
+  const nextPaid = [...paidPeriods(meta), period];
+  row = await Card.mergeMetadata(card.id, {
+    monthly_fee_paid: nextPaid,
+    monthly_fee_usd: PAGO_404_MONTHLY_FEE_USD,
+    monthly_fee_source: 'card_balance',
+    monthly_fee_period: period,
+    freeze_reason: null,
+  }, { status: 'active' });
+  row = await Card.updateStatus(card.id, 'active', { statusReason: '' });
+
+  if (meta.freeze_reason === MONTHLY_FEE_FREEZE_REASON && !deps.skipProvider) {
+    try {
+      if (typeof client.unblockCard === 'function') {
+        const remote = await client.unblockCard(card.pago_card_id, {
+          idempotencyKey: `pago-monthly-unfreeze-${card.id}-${period}`,
+        });
+        row = await syncCardFromProvider(row, remote, 'active');
+        row = await Card.mergeMetadata(card.id, {
+          monthly_fee_paid: nextPaid,
+          freeze_reason: null,
+          monthly_fee_usd: PAGO_404_MONTHLY_FEE_USD,
+          monthly_fee_source: 'card_balance',
+        }, { status: 'active' });
+      }
+    } catch (err) {
+      console.warn('[pago] monthly fee unfreeze skipped:', err.code || err.message);
+    }
+  }
+
+  return { action: 'charged', card: await Card.findById(card.id), period, touchedProvider: true };
+}
+
+/** Local-only pass so My Cards can show a monthly-fee freeze without a provider call. */
+async function markLocalMonthlyFeeFreezes(userId, deps = {}) {
+  const now = deps.now ? new Date(deps.now) : new Date();
+  const cards = await Card.findByUserId(userId);
+  let frozen = 0;
+  for (const card of cards) {
+    if (!monthlyFeeApplies(card)) continue;
+    if (String(card.status || '').toLowerCase() === 'terminated') continue;
+    const period = currentDuePeriod(card.created_at || card.activated_at, now);
+    if (!period) continue;
+    const meta = parseCardMeta(card);
+    if (feeAlreadyPaid(meta, period)) continue;
+    if (canCollectMonthlyFee(cardBalanceUsd(card), { minRemainingUsd: MIN_CARD_REMAINING_USD })) continue;
+    if (meta.freeze_reason === MONTHLY_FEE_FREEZE_REASON && String(card.status) === 'frozen') continue;
+    await freezeCardForMonthlyFee(card, period, { ...deps, skipProvider: true });
+    frozen += 1;
+  }
+  return { frozen };
+}
+
 module.exports = {
   PAGO_PRODUCTS,
   DEFAULT_ISSUE_PRODUCT,
@@ -1672,6 +1861,9 @@ module.exports = {
   MIN_CARD_REMAINING_USD,
   syncPagoCardsForUser,
   importPagoCardById,
+  settlePagoMonthlyFee,
+  markLocalMonthlyFeeFreezes,
+  PAGO_404_MONTHLY_FEE_USD,
   mapPagoStatus,
   getWalletProvisioningInfo,
   normalizePagoCardTransactions,

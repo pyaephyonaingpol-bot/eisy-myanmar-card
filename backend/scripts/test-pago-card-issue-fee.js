@@ -95,7 +95,7 @@ function sampleCard(overrides = {}) {
     currency: 'USD',
     status: 'active',
     name_on_card: 'Fee User',
-    email: 'issue-fee@example.com',
+    email: 'issue-fee@gmail.com',
     last_four: '4040',
     expiry_month: '11',
     expiry_year: '30',
@@ -122,7 +122,7 @@ async function run() {
   const shortUser = await User.create({
     name: 'Short Wallet',
     phone: `8${String(stamp).slice(-9)}`,
-    email: `issue-short-${stamp}@example.com`,
+    email: `issue-short-${stamp}@gmail.com`,
     pinHash: null,
   });
   await getDb().run('UPDATE users SET balance_usdt = 4 WHERE id = ?', shortUser.id);
@@ -156,7 +156,7 @@ async function run() {
   const funded = await User.create({
     name: 'Funded Wallet',
     phone: `7${String(stamp).slice(-9)}`,
-    email: `issue-funded-${stamp}@example.com`,
+    email: `issue-funded-${stamp}@gmail.com`,
     pinHash: null,
   });
   await getDb().run('UPDATE users SET balance_usdt = 200 WHERE id = ?', funded.id);
