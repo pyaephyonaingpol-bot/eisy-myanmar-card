@@ -63,7 +63,7 @@ const STRIP_FORWARD_HEADERS = new Set([
   PAGO_PROXY_ACCESS_HEADER,
 ]);
 
-/** Business paths the server client actually calls. Collection GET and /api/admin are denied. */
+/** Business and admin paths the server client calls. Collection GET stays denied. */
 const CARD_ID_RE = '[A-Za-z0-9_-]{1,80}';
 
 function proxyPathAllowed(method, pathname) {
@@ -76,6 +76,10 @@ function proxyPathAllowed(method, pathname) {
   if (m === 'POST' && new RegExp(`^/api/v1/cards/${CARD_ID_RE}/(fund|withdraw|block|unblock|terminate)$`).test(p)) {
     return true;
   }
+  if (m === 'GET' && (p === '/api/admin/balance' || p === '/api/admin/transactions' || p === '/api/admin/deposits')) {
+    return true;
+  }
+  if (m === 'POST' && p === '/api/admin/allcards') return true;
   return false;
 }
 

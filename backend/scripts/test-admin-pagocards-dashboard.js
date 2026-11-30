@@ -40,9 +40,11 @@ assert.ok(service.includes('fetchPagoAdminAllCards'), 'allcards service');
 assert.ok(service.includes('enrichAdminCards'), 'local user enrichment');
 assert.ok(service.includes('MIN_CARD_REMAINING') === false, 'service file is admin-only');
 
-assert.ok(client.includes('/api/admin/balance'), 'client admin balance path');
-assert.ok(client.includes('/api/admin/allcards'), 'client admin allcards path');
-assert.ok(client.includes('/api/admin/transactions'), 'client admin transactions path');
-assert.ok(client.includes('/api/admin/deposits'), 'client admin deposits path');
+assert.ok(client.includes("adminPath('/admin/balance')"), 'client admin balance path');
+assert.ok(client.includes("adminPath('/admin/allcards')"), 'client admin allcards path');
+assert.ok(client.includes("adminPath('/admin/transactions')"), 'client admin transactions path');
+assert.ok(client.includes("adminPath('/admin/deposits')"), 'client admin deposits path');
+assert.ok(client.includes('isAdminSuccessEnvelope'), 'admin responses without a data field are accepted');
+assert.ok(client.includes('page_number'), 'admin list query uses page_number');
 
 console.log('admin pagocards dashboard checks passed');
