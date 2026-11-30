@@ -416,6 +416,61 @@ const sampleCard = {
     }
   }
 
+  {
+    const adminUrl = joinPagoRequestUrl('http://167.99.179.130:3000/api/pago', '/api/admin/balance');
+    assert.strictEqual(adminUrl, 'http://167.99.179.130:3000/api/pago/api/admin/balance');
+  }
+
+  {
+    const { api, calls } = clientWith(async () => jsonResponse(200, {
+      status: 'success',
+      master_wallet_balance: 250.5,
+      visa_wallet_balance: 100.25,
+      giftcard_wallet_balance: 40,
+    }));
+    const balance = await api.getAdminBalance();
+    assert.strictEqual(balance.master_wallet_balance, 250.5);
+    assert.ok(String(calls[0].url).endsWith('/api/admin/balance'));
+    assert.strictEqual(calls[0].init.headers.publickey, 'pub-test-key');
+    assert.strictEqual(calls[0].init.headers.secretkey, 'sec-test-key');
+    assert.ok(!calls[0].init.headers['Content-Type'], 'admin GET must not send an empty JSON content type');
+  }
+
+  {
+    const { api, calls } = clientWith(async () => jsonResponse(200, {
+      status: 'success',
+      total: 1,
+      transactions: [{ uuid: 'tx-1', description: 'Wallet funding', amount: '50.00' }],
+    }));
+    const rows = await api.listAdminTransactions({ page: 2, per_page: 20 });
+    assert.strictEqual(rows.transactions[0].uuid, 'tx-1');
+    const txUrl = new URL(String(calls[0].url));
+    assert.ok(txUrl.pathname.endsWith('/api/admin/transactions'));
+    assert.strictEqual(txUrl.searchParams.get('page_number'), '2');
+    assert.strictEqual(txUrl.searchParams.get('per_page'), '20');
+    assert.strictEqual(txUrl.searchParams.get('page'), null);
+  }
+
+  {
+    const { api } = clientWith(async () => jsonResponse(200, {
+      status: 'success',
+      deposits: [{ amount: '100.00', status: 'success' }],
+    }));
+    const rows = await api.listAdminDeposits({});
+    assert.strictEqual(rows.deposits[0].amount, '100.00');
+  }
+
+  {
+    const { api } = clientWith(async () => jsonResponse(200, {
+      status: 'success',
+      message: 'missing data',
+    }));
+    await assert.rejects(
+      () => api.getCardDetails('card_no_data'),
+      (err) => err.code === 'PAGO_BAD_RESPONSE'
+    );
+  }
+
   console.log('Pago Card client checks passed');
 })().catch((err) => {
   console.error(err);

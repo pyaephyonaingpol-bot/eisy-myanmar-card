@@ -60,6 +60,13 @@ async function testProxyForwardsPath() {
     assert.strictEqual(listBody.code, 'PAGO_PROXY_PATH');
     assert.strictEqual(lastUpstreamPath, '', 'collection list must not be forwarded');
 
+    const adminBalance = await fetch(`http://127.0.0.1:${appPort}/api/pago/api/admin/balance`, {
+      method: 'GET',
+      headers: { 'x-eisy-pago-proxy-key': proxyKey, publickey: 'k', secretkey: 's' },
+    });
+    assert.strictEqual(adminBalance.status, 200);
+    assert.strictEqual(lastUpstreamPath, '/api/admin/balance');
+
     const url = `http://127.0.0.1:${appPort}/api/pago/cards/test-id`;
     const res = await fetch(url, {
       method: 'GET',

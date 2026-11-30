@@ -198,6 +198,30 @@ function responseSnippet(text: string): string {
   return String(text || '').replace(/\s+/g, ' ').trim().slice(0, 180);
 }
 
+/** Log upstream status and a short body. Secrets and query strings stay out. */
+function logPagoUpstream(method: string, path: string, status: number, body: string, secrets: string[]) {
+  const pathOnly = String(path || '').split('?')[0].slice(0, 160);
+  console.error(
+    '[pago] upstream',
+    JSON.stringify({
+      method,
+      path: pathOnly,
+      status,
+      body: redact(responseSnippet(body), secrets),
+    })
+  );
+}
+
+/**
+ * Admin balance, transactions, and deposits return `status: success` with
+ * fields on the root object. They do not use the business `{ data }` envelope.
+ */
+function isAdminSuccessEnvelope(path: string, payload: PagoEnvelope<unknown> | null): boolean {
+  if (!payload || String(payload.status || '').toLowerCase() !== 'success') return false;
+  const pathOnly = String(path || '').split('?')[0];
+  return /\/admin\/(balance|transactions|deposits|allcards)$/i.test(pathOnly);
+}
+
 /** Safe for logs: proxy host only (no path/query). */
 function proxyHostForLog(baseUrl: string): string {
   try {
@@ -467,6 +491,7 @@ async function pagoRequest<T>(
         ? `Pago proxy returned HTTP ${status} instead of JSON. URL: ${method} ${url}. Upstream body: ${snippet}`
         : `Pago Card returned a non-JSON response (HTTP ${status}). URL: ${method} ${url}. Upstream body: ${snippet}`;
       console.error(`[pago] non-JSON HTTP ${status} ${method} ${url} body=${snippet}`);
+      logPagoUpstream(method, path, status, text, secrets);
       throw new PagoCardError(redact(message, secrets), {
         status,
         code: 'PAGO_BAD_RESPONSE',
@@ -475,6 +500,7 @@ async function pagoRequest<T>(
   }
 
   if (!response.ok || payload?.status === 'failure' || payload == null) {
+    logPagoUpstream(method, path, response.status, text, [config.apiKey, config.secretKey]);
     const fullUrl = requestUrl;
     if (response.status === 404 && process.env.PAGO_CARD_SILENCE_HTTP_LOG !== 'true') {
       console.warn(
@@ -507,6 +533,10 @@ async function pagoRequest<T>(
   }
 
   if (payload.data === undefined || payload.data === null) {
+    if (isAdminSuccessEnvelope(path, payload)) {
+      return payload as T;
+    }
+    logPagoUpstream(method, path, response.status, text, [config.apiKey, config.secretKey]);
     throw new PagoCardError(payload.message || 'Pago Card response did not include data', {
       status: response.status,
       code: 'PAGO_BAD_RESPONSE',
@@ -882,14 +912,27 @@ function createPagoCardClient(options: PagoCardClientOptions = {}) {
     });
   }
 
-  async function listAdminTransactions(query: Record<string, string | number | undefined> = {}): Promise<unknown> {
-    const config = resolveConfig(options);
+  function adminListQuery(query: Record<string, string | number | undefined> = {}): string {
     const params = new URLSearchParams();
-    for (const [key, value] of Object.entries(query)) {
+    const page = query.page_number ?? query.page;
+    const perPage = query.per_page;
+    if (page !== undefined && page !== null && String(page).trim() !== '') {
+      params.set('page_number', String(page));
+    }
+    if (perPage !== undefined && perPage !== null && String(perPage).trim() !== '') {
+      params.set('per_page', String(perPage));
+    }
+    for (const key of ['uuid', 'searchterm']) {
+      const value = query[key];
       if (value === undefined || value === null || String(value).trim() === '') continue;
       params.set(key, String(value));
     }
-    const qs = params.toString();
+    return params.toString();
+  }
+
+  async function listAdminTransactions(query: Record<string, string | number | undefined> = {}): Promise<unknown> {
+    const config = resolveConfig(options);
+    const qs = adminListQuery(query);
     return pagoRequest(config, 'GET', `${adminPath('/admin/transactions')}${qs ? `?${qs}` : ''}`, {
       timeoutMs: requestTimeoutMs,
     });
@@ -897,12 +940,7 @@ function createPagoCardClient(options: PagoCardClientOptions = {}) {
 
   async function listAdminDeposits(query: Record<string, string | number | undefined> = {}): Promise<unknown> {
     const config = resolveConfig(options);
-    const params = new URLSearchParams();
-    for (const [key, value] of Object.entries(query)) {
-      if (value === undefined || value === null || String(value).trim() === '') continue;
-      params.set(key, String(value));
-    }
-    const qs = params.toString();
+    const qs = adminListQuery(query);
     return pagoRequest(config, 'GET', `${adminPath('/admin/deposits')}${qs ? `?${qs}` : ''}`, {
       timeoutMs: requestTimeoutMs,
     });

@@ -4303,15 +4303,15 @@
       const tiles = [
         {
           label: 'Funding wallet',
-          value: this.readAdminPagoWalletSlice(balance, ['funding', 'funding_wallet', 'funding_balance', 'wallet_funding']),
+          value: this.readAdminPagoWalletSlice(balance, ['master_wallet_balance', 'funding', 'funding_wallet', 'funding_balance', 'wallet_funding']),
         },
         {
           label: 'Visa wallet',
-          value: this.readAdminPagoWalletSlice(balance, ['visa', 'visa_wallet', 'visa_balance', 'wallet_visa']),
+          value: this.readAdminPagoWalletSlice(balance, ['visa_wallet_balance', 'visa', 'visa_wallet', 'visa_balance', 'wallet_visa']),
         },
         {
           label: 'Gift card wallet',
-          value: this.readAdminPagoWalletSlice(balance, ['giftcard', 'gift_card', 'giftcard_wallet', 'gift_card_wallet', 'giftcard_balance']),
+          value: this.readAdminPagoWalletSlice(balance, ['giftcard_wallet_balance', 'giftcard', 'gift_card', 'giftcard_wallet', 'gift_card_wallet', 'giftcard_balance']),
         },
       ];
       return tiles.map((tile) =>
