@@ -534,12 +534,9 @@ async function issuePagoCardForUser({
     rethrowPago(err);
   }
 
-  // Create often returns card_number/cvv null; Get Card fills PAN/CVV/expiry.
-  created = await enrichCreatedCard(created, {
-    ...deps,
-    timeoutMs: CARD_FETCH_TIMEOUT_MS,
-  });
-
+  // Persist as soon as Pagocards returns an id. Details enrichment is a second
+  // round trip; waiting for it let the gateway return HTML 504 before cards_v2
+  // had a row, so My Cards stayed empty.
   const fields = cardFieldsFromProvider(created);
   if (!fields.pagoCardId) {
     throw httpError('Pago Card did not return a card id', 502, 'PAGO_BAD_RESPONSE');
@@ -579,6 +576,24 @@ async function issuePagoCardForUser({
       wrapped.detail = String(err.message || err);
       wrapped.import_detail = String(importErr.message || importErr);
       throw wrapped;
+    }
+  }
+
+  if (needsSensitiveDetails(created)) {
+    try {
+      const enriched = await enrichCreatedCard(created, {
+        ...deps,
+        timeoutMs: Math.min(CARD_FETCH_TIMEOUT_MS, 5000),
+      });
+      if (!needsSensitiveDetails(enriched)) {
+        const enrichedFields = cardFieldsFromProvider(enriched);
+        row = await Card.updateFromPago(row.id, enrichedFields);
+      }
+    } catch (err) {
+      console.warn('[pago] post-create enrich skipped:', err.code || err.message, {
+        pago_card_id: fields.pagoCardId,
+        local_card_id: row?.id || null,
+      });
     }
   }
 

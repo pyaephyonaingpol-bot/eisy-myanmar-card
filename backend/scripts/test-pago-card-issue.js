@@ -40,7 +40,7 @@ function sampleCard(overrides = {}) {
     currency: 'USD',
     status: 'active',
     name_on_card: 'Test User',
-    email: 'pago-issue@example.com',
+    email: 'pago-issue@gmail.com',
     last_four: '4242',
     expiry_month: '12',
     expiry_year: '30',
@@ -84,10 +84,11 @@ async function run() {
   assert.ok(dash.includes('_pagoCardRequestGuard'), 'card request in-flight guard');
   assert.ok(dash.includes('setSubmitBusy(btn, true'), 'card request submit shows busy state');
   assert.ok(dash.includes('pago_request_creating'), 'creating label for card request button');
-  assert.ok(dash.includes('timeoutMs: 16000'), 'card list client timeout');
+  assert.ok(dash.includes('timeoutMs: 20000'), 'card list client timeout');
   assert.ok(dash.includes('timeoutMs: 24000'), 'card detail client timeout');
   assert.ok(dash.includes('pago_network_error'), 'card detail network error copy');
   assert.ok(dash.includes('cardTimeoutMessage'), 'timeout toast helper');
+  assert.ok(dash.includes('cardIssueNeedsReconcile'), '504 during issue reconciles the card list');
   const { withCardApiTimeout } = require('../src/services/pagoCardService');
   await assert.rejects(
     () => withCardApiTimeout(new Promise(() => {}), 1000, 'Card fetch'),
@@ -118,7 +119,7 @@ async function run() {
   const user = await User.create({
     name: 'Pago Tester',
     phone: `9${String(stamp).slice(-9)}`,
-    email: `pago-issue-${stamp}@example.com`,
+    email: `pago-issue-${stamp}@gmail.com`,
     pinHash: null,
   });
   await db.run('UPDATE users SET balance_usdt = 100 WHERE id = ?', user.id);
@@ -129,7 +130,7 @@ async function run() {
     async createVirtualCard(input) {
       calls += 1;
       assert.strictEqual(input.product_code, 'us_493_visa_bin_v2');
-      assert.strictEqual(input.initial_load, 10.12);
+      assert.strictEqual(input.initial_load, 10.13);
       // Provider create often omits PAN/CVV — local save must enrich via getCardDetails.
       return sampleCard({ card_number: null, cvv: null, status: 'active' });
     },
@@ -186,48 +187,56 @@ async function run() {
   const { quoteCardIssuanceCheckout } = require('../src/constants/cardIssuanceFees');
   const { getCardPricingSettings } = require('../src/services/settingsService');
   const issueQuote = quoteCardIssuanceCheckout({
-    initialLoadUsd: 10.12,
+    initialLoadUsd: 10.13,
     settings: await getCardPricingSettings(),
   });
   assert.ok(issueQuote.card_issuance_fee_usd > 0, 'default issuing fee is charged');
   assert.strictEqual(issued.debited_usdt, issueQuote.total_usd);
-  assert.strictEqual(issued.pricing.initial_load_usd, 10.12);
+  assert.strictEqual(issued.pricing.initial_load_usd, 10.13);
   const afterIssue = Math.round((100 - issueQuote.total_usd) * 100) / 100;
   assert.strictEqual(await balanceOf(user.id), afterIssue);
+
+  const userFail = await User.create({
+    name: 'Pago Fail',
+    phone: `8${String(stamp).slice(-9)}`,
+    email: `pago-fail-${stamp}@gmail.com`,
+    pinHash: null,
+  });
+  await db.run('UPDATE users SET balance_usdt = 100 WHERE id = ?', userFail.id);
 
   const failing = {
     async createVirtualCard() {
       const err = new Error('provider down');
       err.code = 'PAGO_REQUEST_FAILED';
-      err.status = 502;
+      err.status = 400;
       throw err;
     },
   };
   await assert.rejects(
     () => issuePagoCardForUser({
-      userId: user.id,
+      userId: userFail.id,
       productCode: '536_master',
       firstName: 'Pago',
       lastName: 'Tester',
-      email: user.email,
+      email: userFail.email,
       initialLoad: 10,
     }, { client: failing }),
     (err) => err.code === 'PAGO_REQUEST_FAILED'
   );
-  assert.strictEqual(await balanceOf(user.id), afterIssue, 'failed issue refunds the wallet');
+  assert.strictEqual(await balanceOf(userFail.id), 100, 'failed issue refunds the wallet');
 
   await assert.rejects(
     () => issuePagoCardForUser({
-      userId: user.id,
+      userId: userFail.id,
       productCode: 'us_493_visa_atm',
       firstName: 'Pago',
       lastName: 'Tester',
-      email: user.email,
+      email: userFail.email,
       initialLoad: 10,
     }, { client }),
     (err) => err.code === 'VALIDATION_ERROR'
   );
-  assert.strictEqual(await balanceOf(user.id), afterIssue, 'rejected ATM load does not debit');
+  assert.strictEqual(await balanceOf(userFail.id), 100, 'rejected ATM load does not debit');
 
   const topped = await topUpPagoCard({
     userId: user.id,
@@ -288,12 +297,19 @@ async function run() {
       throw new Error('should not be called when PAN/CVV already present');
     },
   };
+  const userRepair = await User.create({
+    name: 'Pago Repair',
+    phone: `7${String(stamp).slice(-9)}`,
+    email: `pago-repair-${stamp}@gmail.com`,
+    pinHash: null,
+  });
+  await db.run('UPDATE users SET balance_usdt = 100 WHERE id = ?', userRepair.id);
   const repaired = await issuePagoCardForUser({
-    userId: user.id,
+    userId: userRepair.id,
     productCode: 'us_404_visa_bin',
     firstName: 'Pago',
     lastName: 'Tester',
-    email: user.email,
+    email: userRepair.email,
     initialLoad: 10,
   }, { client: repairedClient });
   assert.strictEqual(repaired.card.pago_card_id, 'card_pago_repaired');
@@ -322,12 +338,19 @@ async function run() {
       });
     },
   };
+  const userIframe = await User.create({
+    name: 'Pago Iframe',
+    phone: `6${String(stamp).slice(-9)}`,
+    email: `pago-iframe-${stamp}@gmail.com`,
+    pinHash: null,
+  });
+  await db.run('UPDATE users SET balance_usdt = 100 WHERE id = ?', userIframe.id);
   const iframeRepaired = await issuePagoCardForUser({
-    userId: user.id,
+    userId: userIframe.id,
     productCode: 'us_404_visa_bin',
     firstName: 'Pago',
     lastName: 'Tester',
-    email: user.email,
+    email: userIframe.email,
     initialLoad: 10,
   }, { client: iframeRepairedClient });
   assert.strictEqual(iframeRepaired.card.pago_card_id, 'card_pago_iframe');
