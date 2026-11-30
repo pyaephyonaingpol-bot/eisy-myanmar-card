@@ -28,6 +28,18 @@ assert.ok(routes.includes('withCardApiSoftBudget'), 'cards routes use soft budge
 assert.ok(routes.includes('background === true'), 'POST /cards/sync supports background');
 assert.ok(routes.includes('sync_deferred'), 'GET /cards reports deferred sync');
 assert.ok(routes.includes('Showing saved cards'), 'sync failure falls back to local cards');
+assert.ok(routes.includes('keep_cache'), 'slow card reads keep the client cache');
+assert.ok(routes.includes('logCardTimeout'), 'card routes log timeout route and duration');
+assert.ok(routes.includes('refreshAttempts: 1'), 'card detail does not stack provider retries');
+const proxy = read('backend/src/routes/pagocardsProxy.js');
+assert.ok(proxy.includes('PAGO_PROXY_UPSTREAM_TIMEOUT'), 'proxy converts upstream HTML 504 to JSON');
+assert.ok(proxy.includes('PAGO_PROXY_TIMEOUT'), 'proxy timeout is JSON, not a gateway page');
+assert.ok(!proxy.includes("PAGO_PROXY_TIMEOUT_MS) || 60000"), 'proxy timeout stays under the gateway limit');
+const { safeUpstreamTarget } = require('../src/services/cardTimeoutLog');
+assert.strictEqual(
+  safeUpstreamTarget('https://proxy.example/api/v1/cards/abc?secretkey=hidden'),
+  'proxy.example/api/v1/cards/abc'
+);
 console.log('ok');
 
 section('Dashboard never awaits Pago before local GET');
@@ -43,6 +55,8 @@ assert.ok(
   'local-first comment/path'
 );
 assert.ok(dash.includes("body?.background") || dash.includes('background: true'), 'posts background flag');
+assert.ok(dash.includes('cardReadShouldRecover'), 'list and detail recover from a gateway 504');
+assert.ok(dash.includes('keep_cache'), 'client keeps cached cards when the list read times out');
 console.log('ok');
 
 section('Cache bust');

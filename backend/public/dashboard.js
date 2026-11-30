@@ -9928,7 +9928,7 @@ const Dashboard = {
       return data;
     } catch (err) {
       if (this._pagoTxRequestId !== requestId) return null;
-      const timedOut = err?.code === 'REQUEST_TIMEOUT' || err?.code === 'PAGO_TIMEOUT' || err?.code === 'CARD_REQUEST_TIMEOUT';
+      const timedOut = this.cardReadShouldRecover(err);
       const message = timedOut
         ? this.i18nText('pago_tx_timeout', 'Transactions timed out. Tap Refresh.')
         : (err?.message || this.i18nText('pago_tx_error', 'Could not load transactions.'));
@@ -11241,7 +11241,10 @@ const Dashboard = {
       code === 'REQUEST_TIMEOUT'
       || code === 'PAGO_TIMEOUT'
       || code === 'CARD_REQUEST_TIMEOUT'
+      || code === 'INVALID_SERVER_RESPONSE'
+      || code === 'CARD_READ_TIMEOUT'
       || Number(err?.status) === 504
+      || /invalid server response/i.test(msg)
     ) {
       return this.i18nText('pago_timeout', 'Card service timed out. Please try again.');
     }
@@ -11315,14 +11318,32 @@ const Dashboard = {
       return card;
     } catch (err) {
       if (err.code === 'SENSITIVE_AUTH_REQUIRED') this.openPinUnlockModal();
-      else this.toast(this.cardTimeoutMessage(err) || err.message || 'Could not refresh card details', 'error');
+      else if (this.cardReadShouldRecover(err)) {
+        if (local) this.showPagoCardDetail(local);
+        this.toast(
+          this.cardTimeoutMessage(err)
+            || this.i18nText('pago_timeout', 'Card service timed out. Please try again.'),
+          'error'
+        );
+        return local || null;
+      } else {
+        this.toast(this.cardTimeoutMessage(err) || err.message || 'Could not refresh card details', 'error');
+      }
     }
   },
 
-  /**
-   * Reconcile orphaned Pago cards. Prefer background mode so login never waits
-   * on the provider; a follow-up local GET refreshes the UI when imports land.
-   */
+  cardReadShouldRecover(err) {
+    const code = String(err?.code || '');
+    const msg = String(err?.message || '');
+    return (
+      this.cardIssueNeedsReconcile(err)
+      || code === 'REQUEST_TIMEOUT'
+      || code === 'NETWORK_ERROR'
+      || code === 'CARD_READ_TIMEOUT'
+      || /invalid server response/i.test(msg)
+    );
+  },
+
   cardIssueNeedsReconcile(err) {
     const status = Number(err?.status) || 0;
     const code = String(err?.code || '');
@@ -11340,6 +11361,10 @@ const Dashboard = {
     );
   },
 
+  /**
+   * Reconcile orphaned Pago cards. Prefer background mode so login never waits
+   * on the provider; a follow-up local GET refreshes the UI when imports land.
+   */
   async syncPagoCardsFromProvider({
     pagoCardId = null,
     silent = true,
@@ -11548,6 +11573,12 @@ const Dashboard = {
         confirm_ack: confirmAck,
         website: '',
       }, { sensitive: true, timeoutMs: 26000 });
+      if (data?.timed_out || data?.reconcile) {
+        throw Object.assign(new Error(data.error || 'Card creation timed out'), {
+          code: data.code || 'CARD_REQUEST_TIMEOUT',
+          response: data,
+        });
+      }
       const successMsg = data.message
         || this.i18nText('card_issued_ok', 'Your virtual card is ready.');
       this.toast(successMsg, 'ok');
@@ -11843,19 +11874,28 @@ const Dashboard = {
         // Back-compat: older servers returned 404 for empty card lists
         if (err.status === 404 && Array.isArray(err.response?.cards)) {
           data = { cards: err.response.cards, active_index: err.response.active_index || 0 };
-        } else if (err.code === 'REQUEST_TIMEOUT' || err.code === 'NETWORK_ERROR') {
-          // Prefer cache over a hard fail during login hydration.
-          if (this.applyCachedCardsIfAvailable()) {
-            console.warn('[Dashboard] cards GET timed out — using cache:', err.message);
-            if (shouldReconcile) {
-              this.syncPagoCardsFromProvider({ silent: true, background: true }).catch(() => {});
-            }
-            return;
+        } else if (this.cardReadShouldRecover(err)) {
+          // Gateway HTML 504 and provider timeouts must not wipe My Cards.
+          const hadCache = this.applyCachedCardsIfAvailable();
+          console.warn('[Dashboard] cards GET recovered:', err.code || err.message);
+          this.syncPagoCardsFromProvider({ silent: true, background: true }).catch(() => {});
+          if (!silent && !hadCache) {
+            showOutput(
+              'viewCardOutput',
+              this.cardTimeoutMessage(err) || 'Showing saved cards.',
+              true
+            );
           }
-          throw err;
+          return;
         } else {
           throw err;
         }
+      }
+
+      if (data?.keep_cache) {
+        this.applyCachedCardsIfAvailable();
+        this.syncPagoCardsFromProvider({ silent: true, background: true }).catch(() => {});
+        return;
       }
 
       // A create/top-up/remove landed while this GET was in flight — discard stale list.

@@ -26,8 +26,36 @@ const {
   readCardPanUrlFromSources,
   usesPagoPanIframe,
 } = require('../services/pagoPanView');
+const { logCardTimeout } = require('../services/cardTimeoutLog');
 
 const router = express.Router();
+
+/**
+ * Answer a card read before the platform gateway can emit an HTML 504.
+ * `body` is a function so a local row loaded during the request can be included.
+ */
+function armCardReadDeadline(res, { route, upstream, budgetMs, body }) {
+  const started = Date.now();
+  let open = true;
+  const timer = setTimeout(() => {
+    if (!open || res.headersSent) return;
+    open = false;
+    logCardTimeout({
+      route,
+      upstream,
+      durationMs: Date.now() - started,
+      code: 'CARD_ROUTE_DEADLINE',
+      status: 200,
+    });
+    res.status(200).json(typeof body === 'function' ? body() : body);
+  }, budgetMs);
+  return {
+    end() {
+      open = false;
+      clearTimeout(timer);
+    },
+  };
+}
 
 function resolveClientCardStatus(c) {
   if (isPendingCardRecord(c)) return 'pending';
@@ -137,6 +165,22 @@ function setCardsNoStore(res) {
 }
 
 router.get('/cards', requireAuth, requireSensitive, async (req, res) => {
+  const deadline = armCardReadDeadline(res, {
+    route: 'GET /api/user/cards',
+    upstream: 'turso:cards_v2',
+    budgetMs: 12000,
+    body: () => ({
+      success: true,
+      cards: null,
+      card: null,
+      keep_cache: true,
+      timed_out: true,
+      provider_timed_out: true,
+      sync_deferred: false,
+      code: 'CARD_READ_TIMEOUT',
+      message: 'Showing saved cards.',
+    }),
+  });
   try {
     setCardsNoStore(res);
     const user = await User.findById(req.user.id);
@@ -168,10 +212,18 @@ router.get('/cards', requireAuth, requireSensitive, async (req, res) => {
       } catch (err) {
         const { isCardTimeoutError } = require('../services/pagoCardService');
         if (isCardTimeoutError(err)) providerTimedOut = true;
+        logCardTimeout({
+          route: 'GET /api/user/cards',
+          upstream: 'pagocards:/api/v1/cards/getallcards',
+          durationMs: null,
+          code: err.code || 'CARD_REQUEST_TIMEOUT',
+          status: 200,
+        });
         console.warn('[user/cards] pago sync skipped:', err.code || err.message);
       }
     }
 
+    if (res.headersSent) return;
     // Always 200 — empty list is a valid state (new users / post-request).
     // Returning 404 here made the dashboard wipe cards and look "broken".
     res.json({
@@ -182,8 +234,30 @@ router.get('/cards', requireAuth, requireSensitive, async (req, res) => {
       sync_deferred: syncDeferred,
     });
   } catch (err) {
+    if (res.headersSent) return;
+    const { isCardTimeoutError } = require('../services/pagoCardService');
+    if (isCardTimeoutError(err)) {
+      logCardTimeout({
+        route: 'GET /api/user/cards',
+        upstream: 'turso:cards_v2',
+        durationMs: null,
+        code: err.code || 'CARD_REQUEST_TIMEOUT',
+        status: 200,
+      });
+      return res.json({
+        success: true,
+        cards: null,
+        card: null,
+        keep_cache: true,
+        timed_out: true,
+        code: 'CARD_READ_TIMEOUT',
+        message: 'Showing saved cards.',
+      });
+    }
     console.error('[user/cards]', err);
     res.status(500).json({ error: 'Internal server error' });
+  } finally {
+    deadline.end();
   }
 });
 
@@ -560,6 +634,18 @@ router.post(
   cardIssueIpLimiter,
   cardIssueLimiter,
   async (req, res) => {
+    const deadline = armCardReadDeadline(res, {
+      route: 'POST /api/user/cards/request',
+      upstream: 'pagocards:/api/v1/cards',
+      budgetMs: 24000,
+      body: () => ({
+        success: false,
+        timed_out: true,
+        reconcile: true,
+        code: 'CARD_REQUEST_TIMEOUT',
+        error: 'Card creation timed out. Please try again.',
+      }),
+    });
     try {
       setCardsNoStore(res);
       if (!req.user?.id) {
@@ -653,7 +739,9 @@ router.post(
         }
       }
       console.error('[user/cards/request]', err.code || err.message);
-      sendPagoError(res, err, 'Failed to request a virtual card');
+      if (!res.headersSent) sendPagoError(res, err, 'Failed to request a virtual card');
+    } finally {
+      deadline.end();
     }
   }
 );
@@ -663,6 +751,22 @@ router.post(
  * Body may include pago_card_id to import one orphaned card by id.
  */
 router.post('/cards/sync', requireAuth, requireSensitive, async (req, res) => {
+  const deadline = armCardReadDeadline(res, {
+    route: 'POST /api/user/cards/sync',
+    upstream: 'pagocards:/api/v1/cards/getallcards',
+    budgetMs: 22000,
+    body: () => ({
+      success: true,
+      message: 'Card sync is still running in the background. Showing saved cards.',
+      timed_out: true,
+      deferred: true,
+      keep_cache: true,
+      imported: 0,
+      updated: 0,
+      cards: null,
+      card: null,
+    }),
+  });
   try {
     setCardsNoStore(res);
     const background = req.body?.background === true
@@ -691,6 +795,7 @@ router.post('/cards/sync', requireAuth, requireSensitive, async (req, res) => {
         .catch((err) => {
           console.warn('[user/cards/sync] background failed:', err.code || err.message);
         });
+      if (res.headersSent) return;
       return res.json({
         success: true,
         message: 'Card sync started in the background.',
@@ -725,6 +830,7 @@ router.post('/cards/sync', requireAuth, requireSensitive, async (req, res) => {
           : (result.updated > 0
             ? 'Card details refreshed from Pago Card.'
             : 'No new Pago cards to import.');
+    if (res.headersSent) return;
     res.json({
       success: true,
       message,
@@ -739,7 +845,9 @@ router.post('/cards/sync', requireAuth, requireSensitive, async (req, res) => {
     console.error('[user/cards/sync]', err.code || err.message);
     // Prefer local cards over a hard failure when the provider is slow/down.
     try {
+      if (res.headersSent) return;
       const payload = await getUserCardsPayload(req.user.id);
+      if (res.headersSent) return;
       return res.status(200).json({
         success: true,
         message: 'Card sync unavailable. Showing saved cards.',
@@ -751,9 +859,29 @@ router.post('/cards/sync', requireAuth, requireSensitive, async (req, res) => {
         ...payload,
         card: payload.cards.length ? payload.cards[payload.active_index] : null,
       });
-    } catch (_) {
-      sendPagoError(res, err, 'Failed to sync Pago cards');
+    } catch (fallbackErr) {
+      if (res.headersSent) return;
+      logCardTimeout({
+        route: 'POST /api/user/cards/sync',
+        upstream: 'turso:cards_v2',
+        durationMs: null,
+        code: fallbackErr.code || err.code || 'CARD_REQUEST_TIMEOUT',
+        status: 200,
+      });
+      return res.status(200).json({
+        success: true,
+        message: 'Card sync unavailable. Showing saved cards.',
+        timed_out: true,
+        keep_cache: true,
+        deferred: false,
+        imported: 0,
+        updated: 0,
+        cards: null,
+        card: null,
+      });
     }
+  } finally {
+    deadline.end();
   }
 });
 
@@ -834,6 +962,21 @@ router.post('/cards/3ds/:eventId/seen', requireAuth, requireSensitive, async (re
 });
 
 router.get('/cards/:id', requireAuth, requireSensitive, async (req, res) => {
+  let localCard = null;
+  const deadline = armCardReadDeadline(res, {
+    route: 'GET /api/user/cards/:id',
+    upstream: 'pagocards:/api/v1/cards/:id',
+    budgetMs: 12000,
+    body: () => ({
+      success: true,
+      timed_out: true,
+      keep_cache: !localCard,
+      card: localCard,
+      cards: localCard ? [localCard] : null,
+      code: 'CARD_READ_TIMEOUT',
+      message: 'Showing saved card details.',
+    }),
+  });
   try {
     setCardsNoStore(res);
     const cardId = parseInt(req.params.id, 10);
@@ -844,6 +987,7 @@ router.get('/cards/:id', requireAuth, requireSensitive, async (req, res) => {
     if (!row || Number(row.user_id) !== Number(req.user.id)) {
       return res.status(404).json({ error: 'Card not found', code: 'CARD_NOT_FOUND' });
     }
+    localCard = mapCardForClient(row);
     let rowMeta = {};
     try { rowMeta = row?.metadata ? JSON.parse(row.metadata) : {}; } catch (_) { rowMeta = {}; }
     const panFromDbEarly = readCardPanUrlFromSources(row || {}, rowMeta);
@@ -874,10 +1018,15 @@ router.get('/cards/:id', requireAuth, requireSensitive, async (req, res) => {
       try {
         await withCardApiTimeout(
           refreshPagoCard(req.user.id, cardId, {
-            timeoutMs: CARD_FETCH_TIMEOUT_MS + 4000,
+            timeoutMs: CARD_FETCH_TIMEOUT_MS,
+            refreshAttempts: 1,
           }),
-          CARD_FETCH_TIMEOUT_MS + 6000,
-          'Card fetch'
+          CARD_FETCH_TIMEOUT_MS + 1500,
+          'Card fetch',
+          {
+            route: 'GET /api/user/cards/:id',
+            upstream: 'pagocards:/api/v1/cards/:id',
+          }
         );
       } catch (err) {
         if (!isCardProviderSoftError(err)) throw err;
@@ -933,6 +1082,7 @@ router.get('/cards/:id', requireAuth, requireSensitive, async (req, res) => {
     } else {
       card = { ...card, secrets_ready: secretsReady };
     }
+    if (res.headersSent) return;
     res.json({
       card,
       ...payload,
@@ -949,8 +1099,30 @@ router.get('/cards/:id', requireAuth, requireSensitive, async (req, res) => {
       ),
     });
   } catch (err) {
+    if (res.headersSent) return;
+    const { isCardTimeoutError, isCardProviderSoftError } = require('../services/pagoCardService');
+    if (localCard && (isCardTimeoutError(err) || isCardProviderSoftError(err))) {
+      logCardTimeout({
+        route: 'GET /api/user/cards/:id',
+        upstream: 'pagocards:/api/v1/cards/:id',
+        durationMs: null,
+        code: err.code || 'CARD_REQUEST_TIMEOUT',
+        status: 200,
+      });
+      return res.json({
+        success: true,
+        card: localCard,
+        cards: [localCard],
+        timed_out: true,
+        provider_unavailable: !isCardTimeoutError(err),
+        code: 'CARD_READ_TIMEOUT',
+        message: 'Showing saved card details.',
+      });
+    }
     console.error('[user/cards/detail]', err.code || err.message);
     sendPagoError(res, err, 'Failed to load card details');
+  } finally {
+    deadline.end();
   }
 });
 
@@ -992,6 +1164,18 @@ router.get('/cards/:id/wallet', requireAuth, requireSensitive, async (req, res) 
  * GET /api/v1/cards/{id}/transactions — date, merchant, amount, status.
  */
 router.get('/cards/:id/transactions', requireAuth, requireSensitive, async (req, res) => {
+  const deadline = armCardReadDeadline(res, {
+    route: 'GET /api/user/cards/:id/transactions',
+    upstream: 'pagocards:/api/v1/cards/:id/transactions',
+    budgetMs: 10000,
+    body: () => ({
+      success: true,
+      transactions: [],
+      timed_out: true,
+      code: 'CARD_READ_TIMEOUT',
+      message: 'Transactions timed out. Tap Refresh.',
+    }),
+  });
   try {
     setCardsNoStore(res);
     const cardId = parseInt(req.params.id, 10);
@@ -1005,10 +1189,31 @@ router.get('/cards/:id/transactions', requireAuth, requireSensitive, async (req,
       localCardId: cardId,
       page: Number.isFinite(page) ? page : 1,
     });
+    if (res.headersSent) return;
     res.json({ success: true, ...result });
   } catch (err) {
+    if (res.headersSent) return;
+    const { isCardTimeoutError, isCardProviderSoftError } = require('../services/pagoCardService');
+    if (isCardTimeoutError(err) || isCardProviderSoftError(err)) {
+      logCardTimeout({
+        route: 'GET /api/user/cards/:id/transactions',
+        upstream: 'pagocards:/api/v1/cards/:id/transactions',
+        durationMs: null,
+        code: err.code || 'CARD_REQUEST_TIMEOUT',
+        status: 200,
+      });
+      return res.json({
+        success: true,
+        transactions: [],
+        timed_out: true,
+        code: 'CARD_READ_TIMEOUT',
+        message: 'Transactions timed out. Tap Refresh.',
+      });
+    }
     console.error('[user/cards/transactions]', err.code || err.message);
     sendPagoError(res, err, 'Failed to load card transactions');
+  } finally {
+    deadline.end();
   }
 });
 

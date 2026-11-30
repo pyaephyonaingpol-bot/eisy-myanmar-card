@@ -23,6 +23,7 @@ const {
   PAGO_PROXY_ACCESS_HEADER,
   requestHasValidPagoProxyAccess,
 } = require(path.join(__dirname, '../../../lib/pagoProxyAccess.cjs'));
+const { logCardTimeout } = require('../services/cardTimeoutLog');
 
 const router = express.Router();
 
@@ -189,7 +190,12 @@ router.use(async (req, res) => {
   if (body !== undefined) {
     delete headers['content-length'];
   }
-  const timeoutMs = Math.min(120000, Math.max(5000, Number(process.env.PAGO_PROXY_TIMEOUT_MS) || 60000));
+  // Stay under the Vercel function limit so a slow Pagocards call returns JSON
+  // here instead of an HTML gateway 504 ("Invalid server response").
+  const timeoutMs = Math.min(45000, Math.max(1000, Number(process.env.PAGO_PROXY_TIMEOUT_MS) || 20000));
+  const startedAt = Date.now();
+  const upstream = `${target.host}${target.pathname}`;
+  const route = `${method} /api/pago${upPath}`;
 
   try {
     const resp = await fetch(target.href, {
@@ -198,6 +204,29 @@ router.use(async (req, res) => {
       body,
       signal: AbortSignal.timeout(timeoutMs),
     });
+
+    const contentType = String(resp.headers.get('content-type') || '').toLowerCase();
+    const jsonBody = contentType.includes('json');
+    const gatewayStatus = resp.status === 504;
+    const opaqueFailure = resp.status >= 500 && !jsonBody;
+    if (gatewayStatus || opaqueFailure) {
+      try { await resp.body?.cancel(); } catch (_) { /* ignore */ }
+      const code = gatewayStatus ? 'PAGO_PROXY_UPSTREAM_TIMEOUT' : 'PAGO_PROXY_UPSTREAM_ERROR';
+      logCardTimeout({
+        route,
+        upstream,
+        durationMs: Date.now() - startedAt,
+        code,
+        status: 502,
+      });
+      return res.status(502).json({
+        error: gatewayStatus
+          ? 'Pagocards upstream timed out'
+          : 'Pagocards upstream returned a non-JSON error',
+        code,
+        upstream_status: resp.status,
+      });
+    }
 
     const buf = Buffer.from(await resp.arrayBuffer());
     res.status(resp.status);
@@ -209,10 +238,21 @@ router.use(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     return res.send(buf);
   } catch (err) {
-    console.error('[pago/proxy] upstream fetch failed', target.href, err.message || err);
+    const name = String(err?.name || '');
+    const timedOut = name === 'TimeoutError'
+      || name === 'AbortError'
+      || /timed out|timeout/i.test(String(err?.message || ''));
+    const code = timedOut ? 'PAGO_PROXY_TIMEOUT' : 'PAGO_PROXY_UPSTREAM_ERROR';
+    logCardTimeout({
+      route,
+      upstream,
+      durationMs: Date.now() - startedAt,
+      code,
+      status: 502,
+    });
     return res.status(502).json({
-      error: 'Pagocards upstream unreachable',
-      code: 'PAGO_PROXY_UPSTREAM_ERROR',
+      error: timedOut ? 'Pagocards upstream timed out' : 'Pagocards upstream unreachable',
+      code,
     });
   }
 });
