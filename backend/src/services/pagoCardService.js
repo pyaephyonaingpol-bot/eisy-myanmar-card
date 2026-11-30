@@ -47,11 +47,20 @@ const CARD_FETCH_TIMEOUT_MS = parseInt(process.env.CARD_FETCH_TIMEOUT_MS || '800
  */
 const CARD_SYNC_BUDGET_MS = parseInt(process.env.CARD_SYNC_BUDGET_MS || '6000', 10);
 
-function withCardApiTimeout(promise, ms, label = 'Card request') {
+function withCardApiTimeout(promise, ms, label = 'Card request', meta = {}) {
   const timeoutMs = Math.max(1000, Number(ms) || CARD_FETCH_TIMEOUT_MS);
+  const startedAt = Date.now();
   let timer = null;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
+      const { logCardTimeout } = require('./cardTimeoutLog');
+      logCardTimeout({
+        route: meta.route || label,
+        upstream: meta.upstream || null,
+        durationMs: Date.now() - startedAt,
+        code: 'CARD_REQUEST_TIMEOUT',
+        status: 504,
+      });
       reject(httpError(
         `${label} timed out. Please try again.`,
         504,
@@ -1612,9 +1621,22 @@ async function listPagoCardTransactions({ userId, localCardId, page = 1 } = {}, 
     payload = await withCardApiTimeout(
       client.listCardTransactions(card.pago_card_id, pageNum),
       (Number(deps.timeoutMs) || CARD_FETCH_TIMEOUT_MS) + 500,
-      'Card transactions'
+      'Card transactions',
+      {
+        route: 'GET /api/user/cards/:id/transactions',
+        upstream: 'pagocards:/api/v1/cards/:id/transactions',
+      }
     );
   } catch (err) {
+    if (isCardTimeoutError(err) || isCardProviderSoftError(err)) {
+      return {
+        transactions: [],
+        page: pageNum,
+        card_id: card.id,
+        pago_card_id: card.pago_card_id,
+        timed_out: true,
+      };
+    }
     rethrowPago(err);
   }
 

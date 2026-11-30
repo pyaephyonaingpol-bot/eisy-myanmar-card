@@ -199,14 +199,23 @@ function responseSnippet(text: string): string {
 }
 
 /** Log upstream status and a short body. Secrets and query strings stay out. */
-function logPagoUpstream(method: string, path: string, status: number, body: string, secrets: string[]) {
+function logPagoUpstream(
+  method: string,
+  path: string,
+  status: number,
+  body: string,
+  secrets: string[],
+  durationMs?: number
+) {
   const pathOnly = String(path || '').split('?')[0].slice(0, 160);
+  const duration = Number(durationMs);
   console.error(
     '[pago] upstream',
     JSON.stringify({
       method,
       path: pathOnly,
       status,
+      duration_ms: Number.isFinite(duration) ? Math.round(duration) : undefined,
       body: redact(responseSnippet(body), secrets),
     })
   );
@@ -428,6 +437,7 @@ async function pagoRequest<T>(
   options: { body?: unknown; idempotencyKey?: string; timeoutMs?: number } = {}
 ): Promise<T> {
   const timeoutMs = resolveRequestTimeout(options.timeoutMs);
+  const startedAt = Date.now();
   const hasBody = options.body !== undefined;
   const headers = pagoAuthHeaders(config, { withJsonContentType: hasBody });
   if (options.idempotencyKey) headers['Idempotency-Key'] = options.idempotencyKey;
@@ -456,6 +466,7 @@ async function pagoRequest<T>(
           path,
           url: requestUrl,
           timeoutMs,
+          duration_ms: Date.now() - startedAt,
           timedOut,
           code: timedOut ? 'PAGO_TIMEOUT' : 'PAGO_NETWORK',
           errName,
@@ -490,8 +501,8 @@ async function pagoRequest<T>(
       const message = proxyDown
         ? `Pago proxy returned HTTP ${status} instead of JSON. URL: ${method} ${url}. Upstream body: ${snippet}`
         : `Pago Card returned a non-JSON response (HTTP ${status}). URL: ${method} ${url}. Upstream body: ${snippet}`;
-      console.error(`[pago] non-JSON HTTP ${status} ${method} ${url} body=${snippet}`);
-      logPagoUpstream(method, path, status, text, secrets);
+      console.error(`[pago] non-JSON HTTP ${status} ${method} ${url} duration_ms=${Date.now() - startedAt} body=${snippet}`);
+      logPagoUpstream(method, path, status, text, secrets, Date.now() - startedAt);
       throw new PagoCardError(redact(message, secrets), {
         status,
         code: 'PAGO_BAD_RESPONSE',
@@ -500,7 +511,7 @@ async function pagoRequest<T>(
   }
 
   if (!response.ok || payload?.status === 'failure' || payload == null) {
-    logPagoUpstream(method, path, response.status, text, [config.apiKey, config.secretKey]);
+    logPagoUpstream(method, path, response.status, text, [config.apiKey, config.secretKey], Date.now() - startedAt);
     const fullUrl = requestUrl;
     if (response.status === 404 && process.env.PAGO_CARD_SILENCE_HTTP_LOG !== 'true') {
       console.warn(
@@ -536,7 +547,7 @@ async function pagoRequest<T>(
     if (isAdminSuccessEnvelope(path, payload)) {
       return payload as T;
     }
-    logPagoUpstream(method, path, response.status, text, [config.apiKey, config.secretKey]);
+    logPagoUpstream(method, path, response.status, text, [config.apiKey, config.secretKey], Date.now() - startedAt);
     throw new PagoCardError(payload.message || 'Pago Card response did not include data', {
       status: response.status,
       code: 'PAGO_BAD_RESPONSE',
